@@ -114,8 +114,11 @@ def strip_injected_user_message_id_suffix(message_id: str | None) -> str | None:
 def _content_block_text(block: Any) -> str | None:
     if isinstance(block, str):
         return block
-    if isinstance(block, Mapping) and isinstance(text := block.get("text"), str):
-        return text
+    if isinstance(block, Mapping):
+        if isinstance(text := block.get("text"), str):
+            return text
+        if block.get("type") == "refusal" and isinstance(refusal := block.get("refusal"), str):
+            return refusal
     return None
 
 
@@ -156,9 +159,10 @@ def message_to_text(message: Any, *, text_attribute_fallback: bool = False) -> s
             if isinstance(block, str):
                 parts.append(block)
             elif isinstance(block, Mapping):
-                text = block.get("text")
-                if isinstance(text, str):
+                if isinstance(text := block.get("text"), str):
                     parts.append(text)
+                elif isinstance(refusal := block.get("refusal"), str):
+                    parts.append(refusal)
                 else:
                     nested = block.get("content")
                     if isinstance(nested, str):

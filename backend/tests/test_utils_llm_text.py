@@ -285,6 +285,14 @@ def test_extract_response_text_ignores_non_text_blocks() -> None:
     assert extract_response_text(content) == "kept"
 
 
+def test_extract_response_text_reads_refusal_blocks() -> None:
+    content = [
+        {"type": "text", "text": "Before"},
+        {"type": "refusal", "refusal": "I cannot help with that."},
+    ]
+    assert extract_response_text(content) == "Before\nI cannot help with that."
+
+
 def test_extract_response_text_mixes_string_and_dict_blocks() -> None:
     content = ["intro", {"type": "text", "text": "body"}]
     assert extract_response_text(content) == "intro\nbody"

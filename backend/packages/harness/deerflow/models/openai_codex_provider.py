@@ -227,6 +227,14 @@ class CodexChatModel(BaseChatModel):
             return "\n".join(part for part in parts if part)
 
         if isinstance(content, dict):
+            if content.get("type") == "refusal":
+                refusal = content.get("refusal")
+                if isinstance(refusal, str):
+                    return refusal
+            if content.get("type") == "non_standard":
+                value = content.get("value")
+                if isinstance(value, dict) and value.get("type") == "refusal" and isinstance(value.get("refusal"), str):
+                    return value["refusal"]
             for key in ("text", "output"):
                 value = content.get(key)
                 if isinstance(value, str):
@@ -264,6 +272,13 @@ class CodexChatModel(BaseChatModel):
                 if msg.content:
                     content = self._normalize_content(msg.content)
                     input_items.append({"role": "assistant", "content": content})
+                else:
+                    # Some flows keep only the structured refusal signal after
+                    # rewriting content. Replaying the refusal text is better
+                    # than sending an empty assistant turn.
+                    refusal = msg.additional_kwargs.get("refusal")
+                    if isinstance(refusal, str) and refusal:
+                        input_items.append({"role": "assistant", "content": refusal})
                 # Malformed calls are parked on ``invalid_tool_calls``, but
                 # DanglingToolCallMiddleware answers them with a placeholder ToolMessage;
                 # Responses rejects that function_call_output unless its function_call
@@ -477,7 +492,10 @@ class CodexChatModel(BaseChatModel):
 
     def _parse_response(self, response: dict) -> ChatResult:
         """Parse Codex Responses API response into LangChain ChatResult."""
-        content = ""
+        content: str | list[dict[str, Any]] = ""
+        content_blocks: list[dict[str, Any]] = []
+        refusal_texts: list[str] = []
+        text_parts: list[str] = []
         tool_calls = []
         invalid_tool_calls = []
         reasoning_content = ""
@@ -493,7 +511,20 @@ class CodexChatModel(BaseChatModel):
             elif output_item.get("type") == "message":
                 for part in output_item.get("content", []):
                     if part.get("type") == "output_text":
-                        content += part.get("text", "")
+                        text = part.get("text")
+                        if isinstance(text, str):
+                            text_parts.append(text)
+                            content_blocks.append({"type": "text", "text": text})
+                    elif part.get("type") == "refusal":
+                        refusal = part.get("refusal")
+                        if isinstance(refusal, str):
+                            # A completed refusal is visible assistant content,
+                            # not a transient empty result for the middleware
+                            # to retry. Keep the native refusal block shape and
+                            # mirror the text into additional_kwargs.refusal for
+                            # consumers that read the provider signal.
+                            refusal_texts.append(refusal)
+                            content_blocks.append({"type": "refusal", "refusal": refusal})
             elif output_item.get("type") == "function_call":
                 parsed_arguments, invalid_tool_call = self._parse_tool_call_arguments(output_item)
                 if invalid_tool_call:
@@ -509,11 +540,21 @@ class CodexChatModel(BaseChatModel):
                     }
                 )
 
+        if refusal_texts:
+            # Only responses with an actual refusal switch to the block-list
+            # shape; text-only responses keep the byte-for-byte string content
+            # existing callers depend on.
+            content = content_blocks
+        else:
+            content = "".join(text_parts)
+
         usage = response.get("usage") or {}
         usage_metadata = _build_usage_metadata(usage) if usage else None
         additional_kwargs = {}
         if reasoning_content:
             additional_kwargs["reasoning_content"] = reasoning_content
+        if refusal_texts:
+            additional_kwargs["refusal"] = "".join(refusal_texts)
 
         message = AIMessage(
             content=content,

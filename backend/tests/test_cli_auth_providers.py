@@ -2,8 +2,9 @@ from __future__ import annotations
 
 import json
 
+import httpx
 import pytest
-from langchain_core.messages import HumanMessage, SystemMessage
+from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
 
 from deerflow.models import openai_codex_provider as codex_provider_module
 from deerflow.models.claude_provider import ClaudeChatModel
@@ -307,3 +308,201 @@ def test_codex_provider_preserves_completed_output_when_stream_only_has_placehol
         }
     ]
     assert parsed.generations[0].message.content == "Final from completed"
+
+
+# ---------------------------------------------------------------------------
+# Completed Codex refusals
+# ---------------------------------------------------------------------------
+
+_REFUSAL_TEXT = "I cannot help with that request."
+
+
+def _make_codex_model(monkeypatch, **kwargs) -> CodexChatModel:
+    monkeypatch.setattr(
+        CodexChatModel,
+        "_load_codex_auth",
+        lambda self: CodexCliCredential(access_token="token", account_id="acct"),
+    )
+    return CodexChatModel(model="gpt-5.4", **kwargs)
+
+
+def _message_item(content: list[dict]) -> dict:
+    return {"type": "message", "role": "assistant", "status": "completed", "content": content}
+
+
+def test_codex_provider_preserves_completed_refusal(monkeypatch):
+    model = _make_codex_model(monkeypatch)
+
+    result = model._parse_response(
+        {
+            "status": "completed",
+            "output": [_message_item([{"type": "refusal", "refusal": _REFUSAL_TEXT}])],
+        }
+    )
+
+    message = result.generations[0].message
+    assert message.content == [{"type": "refusal", "refusal": _REFUSAL_TEXT}]
+    assert message.additional_kwargs["refusal"] == _REFUSAL_TEXT
+
+
+def test_codex_provider_text_only_content_shape_unchanged(monkeypatch):
+    model = _make_codex_model(monkeypatch)
+
+    result = model._parse_response(
+        {
+            "model": "gpt-5.4",
+            "status": "completed",
+            "output": [_message_item([{"type": "output_text", "text": "Hello"}, {"type": "output_text", "text": " world"}])],
+            "usage": {},
+        }
+    )
+
+    message = result.generations[0].message
+    assert message.content == "Hello world"
+    assert message.additional_kwargs == {}
+    assert message.response_metadata == {"model": "gpt-5.4", "usage": {}}
+
+
+def test_codex_provider_preserves_mixed_text_and_refusal_order(monkeypatch):
+    model = _make_codex_model(monkeypatch)
+
+    result = model._parse_response(
+        {
+            "output": [
+                _message_item(
+                    [
+                        {"type": "output_text", "text": "Before\n"},
+                        {"type": "refusal", "refusal": _REFUSAL_TEXT},
+                        {"type": "output_text", "text": "\nAfter"},
+                    ]
+                )
+            ]
+        }
+    )
+
+    message = result.generations[0].message
+    assert message.content == [
+        {"type": "text", "text": "Before\n"},
+        {"type": "refusal", "refusal": _REFUSAL_TEXT},
+        {"type": "text", "text": "\nAfter"},
+    ]
+    assert message.additional_kwargs["refusal"] == _REFUSAL_TEXT
+
+
+def test_codex_provider_replays_refusal_blocks_as_text(monkeypatch):
+    model = _make_codex_model(monkeypatch)
+
+    _, input_items = model._convert_messages(
+        [
+            HumanMessage(content="question"),
+            AIMessage(
+                content=[{"type": "refusal", "refusal": _REFUSAL_TEXT}],
+                additional_kwargs={"refusal": _REFUSAL_TEXT},
+            ),
+        ]
+    )
+
+    assert input_items == [
+        {"role": "user", "content": "question"},
+        {"role": "assistant", "content": _REFUSAL_TEXT},
+    ]
+
+
+def test_codex_provider_replays_refusal_metadata_when_content_is_empty(monkeypatch):
+    model = _make_codex_model(monkeypatch)
+
+    _, input_items = model._convert_messages([AIMessage(content="", additional_kwargs={"refusal": _REFUSAL_TEXT})])
+
+    assert input_items == [{"role": "assistant", "content": _REFUSAL_TEXT}]
+
+
+class _SseByteStream(httpx.SyncByteStream, httpx.AsyncByteStream):
+    def __init__(self, events: list[dict]) -> None:
+        self.events = events
+        self.closed = False
+
+    def __iter__(self):
+        for event in self.events:
+            yield f"data: {json.dumps(event)}\n\n".encode()
+
+    async def __aiter__(self):
+        for chunk in self:
+            yield chunk
+
+    def close(self) -> None:
+        self.closed = True
+
+    async def aclose(self) -> None:
+        self.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["refusal", "output_text"])
+@pytest.mark.parametrize("recover_output", [False, True])
+@pytest.mark.parametrize("asynchronous", [False, True])
+async def test_completed_refusal_avoids_agent_empty_response_retry(monkeypatch, kind, recover_output, asynchronous):
+    from types import SimpleNamespace
+
+    import httpx as real_httpx
+    from langchain.agents import create_agent
+    from langchain_core.messages import HumanMessage
+
+    from deerflow.agents.middlewares.llm_error_handling_middleware import LLMErrorHandlingMiddleware
+    from deerflow.agents.middlewares.safety_finish_reason_middleware import SafetyFinishReasonMiddleware
+    from deerflow.agents.middlewares.terminal_response_middleware import TerminalResponseMiddleware
+    from deerflow.config.app_config import AppConfig, LlmCallConfig
+    from deerflow.config.sandbox_config import SandboxConfig
+
+    expected_text = _REFUSAL_TEXT if kind == "refusal" else "Control response"
+    part = {"type": kind, "refusal" if kind == "refusal" else "text": expected_text}
+    item = _message_item([part])
+    response = {
+        "id": "resp_fixture",
+        "model": "gpt-5.4",
+        "status": "completed",
+        "output": [] if recover_output else [item],
+        "usage": {"input_tokens": 3, "output_tokens": 2, "total_tokens": 5},
+    }
+    events = [
+        {"type": "response.output_item.done", "output_index": 0, "item": item},
+        {"type": "response.completed", "response": response},
+    ]
+    requests = []
+    streams = []
+
+    def handle(request):
+        requests.append(request)
+        stream = _SseByteStream(events)
+        streams.append(stream)
+        return real_httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=stream)
+
+    transport = real_httpx.MockTransport(handle)
+    httpx_binding = SimpleNamespace(**{key: getattr(real_httpx, key) for key in dir(real_httpx) if not key.startswith("__")})
+    httpx_binding.Client = lambda **kwargs: real_httpx.Client(transport=transport, trust_env=False, **kwargs)
+    httpx_binding.AsyncClient = lambda **kwargs: real_httpx.AsyncClient(transport=transport, trust_env=False, **kwargs)
+    monkeypatch.setattr(codex_provider_module, "httpx", httpx_binding)
+
+    model = _make_codex_model(monkeypatch)
+    config = AppConfig(
+        sandbox=SandboxConfig(use="test"),
+        llm_call=LlmCallConfig(retry_base_delay_ms=1, retry_cap_delay_ms=1),
+    )
+    graph = create_agent(
+        model,
+        tools=[],
+        middleware=[LLMErrorHandlingMiddleware(app_config=config), TerminalResponseMiddleware(), SafetyFinishReasonMiddleware()],
+    )
+    inputs = {"messages": [HumanMessage(content="Synthetic fixture request")]}
+    state = await graph.ainvoke(inputs) if asynchronous else graph.invoke(inputs)
+    message = state["messages"][-1]
+
+    assert len(requests) == 1
+    if kind == "refusal":
+        assert message.content == [{"type": "refusal", "refusal": expected_text}]
+        assert message.additional_kwargs.get("refusal") == expected_text
+    else:
+        assert message.content == expected_text
+        assert "refusal" not in message.additional_kwargs
+    assert message.usage_metadata == {"input_tokens": 3, "output_tokens": 2, "total_tokens": 5}
+    assert not message.additional_kwargs.get("deerflow_error_fallback")
+    assert all(stream.closed for stream in streams)

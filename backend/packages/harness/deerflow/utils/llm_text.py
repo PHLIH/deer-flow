@@ -237,10 +237,16 @@ def extract_response_text(content: object) -> str:
         for block in content:
             if isinstance(block, str):
                 parts.append(block)
-            elif isinstance(block, dict) and block.get("type") in ("text", "output_text"):
-                text = block.get("text")
-                if isinstance(text, str):
-                    parts.append(text)
+            elif isinstance(block, dict):
+                block_type = block.get("type")
+                if block_type in ("text", "output_text"):
+                    text = block.get("text")
+                    if isinstance(text, str):
+                        parts.append(text)
+                elif block_type == "refusal":
+                    refusal = block.get("refusal")
+                    if isinstance(refusal, str):
+                        parts.append(refusal)
         return "\n".join(parts)
     if content is None:
         return ""

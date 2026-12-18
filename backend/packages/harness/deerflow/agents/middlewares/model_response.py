@@ -42,7 +42,15 @@ def has_visible_content(message: AIMessage) -> bool:
         # Probe by equality, not set membership: `type: []` / `type: {}` are
         # legal JSON from a provider, and hashing an unhashable value would
         # raise TypeError out of the middleware chain instead of skipping.
-        if not isinstance(block, dict) or block.get("type") not in ("text", "output_text"):
+        if not isinstance(block, dict):
+            continue
+        block_type = block.get("type")
+        if block_type == "refusal":
+            refusal = block.get("refusal")
+            if isinstance(refusal, str) and refusal.strip():
+                return True
+            continue
+        if block_type not in ("text", "output_text"):
             continue
         text = block.get("text")
         if isinstance(text, str) and text.strip():

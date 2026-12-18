@@ -170,3 +170,9 @@ def test_restore_original_human_message_without_original_metadata_is_unchanged()
     message = HumanMessage(content="already UI-facing", additional_kwargs={"source": "user"})
 
     assert restore_original_human_message(message) is message
+
+
+def test_message_to_text_and_content_to_text_read_refusal_blocks():
+    content = [{"type": "text", "text": "Before"}, {"type": "refusal", "refusal": "I cannot help with that."}]
+    assert message_to_text({"content": content}) == "BeforeI cannot help with that."
+    assert message_content_to_text(content) == "Before\nI cannot help with that."

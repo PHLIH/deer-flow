@@ -36,3 +36,8 @@ def test_has_visible_content_keeps_visible_text_around_an_unhashable_block_type(
 def test_has_visible_content_skips_unhashable_block_types_without_other_text() -> None:
     message = AIMessage(content=[{"type": {}, "text": "ignored"}])
     assert has_visible_content(message) is False
+
+
+def test_has_visible_content_reads_nonblank_refusal_blocks() -> None:
+    assert has_visible_content(AIMessage(content=[{"type": "refusal", "refusal": "I cannot help with that."}])) is True
+    assert has_visible_content(AIMessage(content=[{"type": "refusal", "refusal": "  \n "}])) is False
